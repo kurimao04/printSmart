@@ -1,0 +1,5 @@
+{
+  "name": "PrintSmart",
+  "description": "Online printing and pickup system for students to upload files, pay digitally, and pick up from local shops.",
+  "requestFramePermissions": []
+}

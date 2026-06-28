@@ -1,0 +1,153 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId}
+// Fields:
+//   - uid: string (required, immutable)
+//   - email: string (required, email format)
+//   - displayName: string (optional)
+//   - role: string (required, enum: ['student', 'shop_owner'])
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: shops
+// Document ID: {shopId}
+// Fields:
+//   - id: string (required, immutable)
+//   - ownerId: string (required, immutable)
+//   - name: string (required, max 100 chars)
+//   - address: string (required, max 500 chars)
+//   - pricing: map (required)
+//   - isOpen: bool (required)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: orders
+// Document ID: {orderId}
+// Fields:
+//   - id: string (required, immutable)
+//   - studentId: string (required, immutable)
+//   - shopId: string (required, immutable)
+//   - fileName: string (required, max 255 chars)
+//   - fileUrl: string (required, url format)
+//   - status: string (required, enum: ['pending', 'printing', 'ready', 'picked_up', 'cancelled'])
+//   - totalPrice: number (required, positive)
+//   - createdAt: timestamp (required, immutable)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && 
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
+         (request.auth.token.email.matches(".*@hcdc\\.edu\\.ph$") && request.auth.token.email_verified == true));
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string && (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      let isAllowedRole = data.role in ['student', 'shop_owner'] || 
+                          (data.role == 'admin' && (isAdmin() || request.auth.token.email.matches(".*@hcdc\\.edu\\.ph$")));
+      return hasOnlyAllowedFields(['uid', 'email', 'displayName', 'role', 'createdAt']) &&
+             data.uid == request.auth.uid &&
+             isValidEmail(data.email) &&
+             isAllowedRole &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidShop(data) {
+      return hasOnlyAllowedFields(['id', 'ownerId', 'name', 'address', 'pricing', 'isOpen', 'status', 'createdAt']) &&
+             (!('id' in data) || data.id is string) &&
+             data.ownerId == (isAdmin() ? data.ownerId : request.auth.uid) &&
+             data.name is string && data.name.size() <= 100 &&
+             data.address is string && data.address.size() <= 500 &&
+             data.isOpen is bool &&
+             (!('status' in data) || data.status in ['pending', 'approved', 'rejected']) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return hasOnlyAllowedFields(['id', 'studentId', 'shopId', 'fileName', 'fileUrl', 'status', 'totalPrice', 'createdAt', 'options']) &&
+             (!('id' in data) || data.id is string) &&
+             data.studentId == request.auth.uid &&
+             data.shopId is string &&
+             data.fileName is string && data.fileName.size() <= 255 &&
+             isValidUrl(data.fileUrl) &&
+             data.status in ['pending', 'printing', 'ready', 'picked_up', 'cancelled'] &&
+             data.totalPrice is number && data.totalPrice >= 0 &&
+             data.createdAt is timestamp &&
+             (!('options' in data) || data.options is map);
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data) &&
+                    request.resource.data.uid == resource.data.uid &&
+                    request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    match /shops/{shopId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidShop(request.resource.data);
+      allow update: if isAuthenticated() && 
+                    (resource.data.ownerId == request.auth.uid || isAdmin()) && 
+                    isValidShop(request.resource.data) &&
+                    request.resource.data.ownerId == resource.data.ownerId &&
+                    request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    match /orders/{orderId} {
+      allow read: if isAuthenticated() && 
+                  (resource.data.studentId == request.auth.uid || 
+                   get(/databases/$(database)/documents/shops/$(resource.data.shopId)).data.ownerId == request.auth.uid ||
+                   isAdmin());
+      
+      allow create: if isAuthenticated() && isValidOrder(request.resource.data);
+      
+      allow update: if isAuthenticated() && 
+                    (resource.data.studentId == request.auth.uid || 
+                     get(/databases/$(database)/documents/shops/$(resource.data.shopId)).data.ownerId == request.auth.uid ||
+                     isAdmin()) &&
+                    // Basic validation
+                    request.resource.data.id == resource.data.id &&
+                    request.resource.data.studentId == resource.data.studentId &&
+                    request.resource.data.shopId == resource.data.shopId &&
+                    request.resource.data.createdAt == resource.data.createdAt;
+    }
+  }
+}
